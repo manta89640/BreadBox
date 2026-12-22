@@ -1,5 +1,11 @@
 # Local core changes
 
+- `plugins/gpu_pica/gpu_pica.c` skips a display-query worker call after the
+  frontend fence when both vertex queues are empty. `pica_scanout.h` narrows
+  held-frame GPU copies on New 3DS while stereo mirroring is inactive. The
+  frontend selects this path in `systems/ps1/gpustereo.c`, where the GPU
+  thread owns the mirroring state. See `tests/pica_scanout/` and
+  `tools/gpu-compare/regress.c`.
 - `plugins/gpulib/gpu_async.c`, `plugins/gpu_pica/gpu_pica.c` and
   `gpu_pica_thread.h` batch contiguous commands on the New 3DS GPU worker
   path. The producer checks space once and copies each uninterrupted run.

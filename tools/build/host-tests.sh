@@ -489,6 +489,7 @@ run boot-scanout     bash tests/app/boot_scanout/run.sh
 run display-fit      bash tests/app/display/run.sh
 run video-teardown   python3 tools/frontend-overhead/library_check.py
 run gpu-async        bash tests/gpu_async/run.sh
+run pica-scanout     bash tests/pica_scanout/run.sh
 run pica-atlas       bash tests/pica_atlas/run.sh
 run pica-decode      bash tests/pica_decode/run.sh
 run pica-pack        bash tests/pica_pack/run.sh

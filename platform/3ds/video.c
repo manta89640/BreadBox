@@ -747,6 +747,14 @@ void video_hold(void)
 	pica_frame_ended();
 }
 
+// The PS1 frame loop has already waited for the GPU worker. Other callers
+// still use video_hold() to order the check after any outstanding work.
+__attribute__((__noinline__, BB_MENU_SECTION("text.tail")))
+void video_hold_synced(void)
+{
+	if (gpu_frame) video_hold();
+}
+
 // UI screens (browser, menus): one frame per refresh. In game, emu.c paces
 // frames by the clock instead.
 void video_present_vsync(bool show_game, void (*draw_top)(void *),

@@ -68,6 +68,34 @@ static void pixel(int x,int y,bool red)
     assert(((sim_target_pixel(x,y)>>11)!=0)==red);
 }
 
+static unsigned owner_calls;
+static int run_on_owner(void (*call)(void *), void *data)
+{
+    owner_calls++;
+    pica_thread_call = NULL;
+    call(data);
+    pica_thread_call = run_on_owner;
+    return 1;
+}
+
+static void check_display_query(void)
+{
+    triangle(20,20,60,20,20,60);
+    unsigned draws = sim_c3d_draws;
+    pica_thread_call = run_on_owner;
+    assert(pica_display_changed());
+    assert(sim_c3d_draws > draws && owner_calls == 1);
+    for (int i = 0; i < 100; i++)
+        assert(!pica_display_changed());
+    gpu.screen.src_x++;
+    assert(pica_display_changed());
+    gpu.screen.src_x--;
+    assert(pica_display_changed());
+    assert(owner_calls == 1);
+    pica_thread_call = NULL;
+    puts("Display queries: 1 pending batch dispatched, 100 idle queries stayed local");
+}
+
 static void atlas_sprite(unsigned index)
 {
     unsigned clut = (128 + index) * 64 + 16;
@@ -471,6 +499,8 @@ int main(void)
     assert(pica_picture(&tex,&l,&t,&r,&b,&w,&h)==PICA_PIC_GPU);
     assert(sim_c3d_draws==draws); // stereo queries cannot rebind/draw
 
+    check_display_query();
+
     // A real flip followed by a large skipped-frame fill must retain red
     // in the presented texture even though PS1 VRAM itself is now black.
     for(int y=0;y<=256;y+=256) {
@@ -482,6 +512,22 @@ int main(void)
         assert((((u16*)tex->data)[sim_tiled(20,y+20,1024)]>>11)==31);
         pixel(20,y+20,false);
     }
+    // An unaligned window in the second VRAM bank. Both filter taps and
+    // the last row must survive a subsequent clear. Tiles outside stay red.
+    gpu.screen.src_x=37; gpu.screen.src_y=263;
+    gpu.screen.w=320; gpu.screen.h=224;
+    u32 green[]={0x0200ff00,xy(0,256),xy(1023,240)};
+    commands(green,3); renderer_flush_queues(); pica_flip();
+    clear(); pica_prepare_present();
+    assert(pica_picture(&tex,&l,&t,&r,&b,&w,&h)==PICA_PIC_GPU);
+    for (int y=263; y<487; y++) {
+        for (int x=36; x<=357; x++)
+            assert(((u16*)tex->data)[sim_tiled(x,y,1024)]==gpu_rgb5551(0,31,0));
+        assert((((u16*)tex->data)[sim_tiled(20,y,1024)]>>11)==31);
+        assert((((u16*)tex->data)[sim_tiled(400,y,1024)]>>11)==31);
+    }
+    gpu.screen.src_x=0; gpu.screen.src_y=256;
+    gpu.screen.w=512; gpu.screen.h=240;
     renderer_update_caches(0,0,1024,512,1); // loading a state invalidates hold
     pica_prepare_present();
     assert(pica_picture(&tex,&l,&t,&r,&b,&w,&h)==PICA_PIC_GPU);

@@ -10,6 +10,7 @@ body=function('void video_game_end(void)','\nvoid video_exit(void)')
 idle=function('static void idle_on_gpu_thread(void *data)','\nstruct present_request')
 hold=function('static void hold_on_gpu_thread(void *unused)','\n// UI screens')
 fixture=r'''
+#define BB_MENU_SECTION(kind) unused
 #define HT(name) ((void)0) // exercise ordinary release teardown
 #include <assert.h>
 #include <stdbool.h>
@@ -52,7 +53,25 @@ static void gpustereo_game_end(void) { assert(!gpu_frame); }
 static bool video_stereo_targets(bool native) { assert(!native && !alive); return true; }
 '''
 main=r'''
+static int owner_calls;
+static int dispatch(void (*call)(void *), void *data) {
+ ++owner_calls;
+ pica_thread_call=NULL;
+ call(data);
+ pica_thread_call=dispatch;
+ return 1;
+}
 int main(void) {
+ pica_thread_call=dispatch;
+ for (int i=0;i<100;i++) video_hold_synced();
+ assert(owner_calls==0 && !submitted);
+ alive=gpu_frame=true;
+ video_hold_synced();
+ assert(owner_calls==1 && submitted && !gpu_frame);
+ video_hold_synced();
+ assert(owner_calls==1);
+ pica_thread_call=NULL;
+ puts("video_hold: 100 idle holds stayed local, one open frame submitted once");
  for (int state=0;state<3;state++) {
   hardware_active=alive=have_frame=true;
   // 0: last presentation restored C2D; 1: held PICA-only frame;

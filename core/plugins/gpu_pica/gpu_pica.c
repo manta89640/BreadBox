@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../gpulib/gpu.h"
-#include "gpu_pica_thread.h"
+#include "pica_scanout.h"
 #include "../gpulib/gpu_timing.h"
 #include "../gpulib/gpu_async.h"
 #include "gpu_pica.h"
@@ -3776,29 +3776,23 @@ void pica_exit(void)
 	dvlb = NULL;
 }
 
-// gpulib, at the flip of a frame that was drawn (vout_update). With
-// frameskip, the shown area is copied so skipped frames keep showing it.
+// Retain each drawn frame at vout_update so skipped frames keep showing it.
 static u32 disp_serial;
 static void pica_flip_local(void)
 {
 	psx3d_skip.pictures++;
-	// A display flip can arrive on an idle vblank, after the drawing frame
-	// was submitted. It still needs a snapshot of the newly displayed bank.
+	// An idle vblank can also flip to a bank that needs a new snapshot.
 	if (ready && gpu.frameskip.set &&
 	    !(gpu.status & PSX_GPU_STATUS_RGB24) && !frame_open && pica_open_frame)
 		pica_open_frame();
 	disp_used = ready && frame_open && gpu.frameskip.set && !(gpu.status & PSX_GPU_STATUS_RGB24)
 		&& gpu.screen.w > 0 && gpu.screen.h > 0;
-	disp_x = gpu.screen.src_x;
-	disp_y = gpu.screen.src_y;
-	disp_w = gpu.screen.w;
-	disp_h = gpu.screen.h;
+	disp_x = gpu.screen.src_x; disp_y = gpu.screen.src_y;
+	disp_w = gpu.screen.w; disp_h = gpu.screen.h;
 	if (disp_used) {
 		flush();
 		disp_serial++;
-		// Queue after the PS1 draws and before any skipped-frame clears.
-		// Copy only the scanout's 8-row tile bands, at the same coordinates
-		// in disp_tex. No readback, CPU pixel copy or GPU wait is needed.
+		// Queue native tile bands before skipped-frame clears, without readback.
 		int y0 = (disp_y & (VRAM_H - 1)) & ~7;
 		int y1 = (disp_y & (VRAM_H - 1)) + disp_h;
 		if (y1 > VRAM_H) { y0 = 0; y1 = VRAM_H; }
@@ -3806,20 +3800,18 @@ static void pica_flip_local(void)
 		u32 offset = y0 * VRAM_W * 2, size = (y1 - y0) * VRAM_W * 2;
 		C3D_FrameSplit(0);
 		st_splits++;
-		GX_TextureCopy((u32 *)((u8 *)vram_tex.data + offset), 0,
+		pica_copy_scanout((u32 *)((u8 *)vram_tex.data + offset), 0,
 			(u32 *)((u8 *)disp_tex.data + offset), 0, size, 8);
 	}
 }
 
-// Finish PS1 work before the frontend prepares Citro2D or binds its target.
-// pica_picture is deliberately a query: both stereo eyes can call it safely.
+// Finish PS1 work before Citro2D so both eyes can query pica_picture safely.
 static void pica_prepare_present_local(void)
 {
 	flush();
 	clear_tex_cache();
 }
 
-// Conservative: offscreen writes also force submission. Movies always present.
 // Called after pica_thread_sync(), on the main thread, with no queued worker work.
 static bool pica_display_changed_local(void)
 {
@@ -3839,16 +3831,24 @@ static void display_changed_on_thread(void *data)
 {
 	*(bool *)data = pica_display_changed_local();
 }
+// After the worker fence, flush() is a no-op unless either batch has work.
+// Keep the extra checks outside the renderer's measured cache lines.
+#ifdef __3DS__
+__attribute__((__noipa__, __section__(".bb_late_cold.text")))
+#endif
+static int query_on_owner(void (*call)(void *), void *data)
+{
+	if (vpos == vstart && !addq.n) return 0;
+	return pica_thread_call(call, data);
+}
 bool pica_display_changed(void)
 {
 	bool changed;
-	if (pica_thread_call && pica_thread_call(display_changed_on_thread, &changed)) return changed;
+	if (pica_thread_call && query_on_owner(display_changed_on_thread, &changed)) return changed;
 	return pica_display_changed_local();
 }
 
-// called by the frontend once per shown frame: the displayed VRAM area.
-// PICA_PIC_GPU: draw tex; PICA_PIC_NONE: the display is off (black);
-// PICA_PIC_CPU: 24-bit mode (movies), the core's own picture
+// Return the GPU texture, a blank display, or the CPU picture for 24-bit films.
 static unsigned st_pic[3];   // frames shown per PICA_PIC_* result
 static int pic_x, pic_y, pic_w, pic_h;   // the last area shown
 static C3D_Tex *pic_tex;

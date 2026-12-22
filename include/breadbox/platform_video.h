@@ -20,6 +20,7 @@ void video_gpu_frame_begin(void);
 bool video_gpu_frame_open(void);
 
 void video_hold(void);
+void video_hold_synced(void);   // after the PS1 GPU worker fence
 bool video_display_changed(void);
 void video_present_screens(bool show_game, bool repaint_top, void (*draw_top)(void *),
 	void (*draw_bottom)(void *), void *ud);

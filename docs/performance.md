@@ -79,7 +79,27 @@ Run `bash tests/gpu_async/run.sh` to check packet order, emulated cycles,
 stereo depth callbacks, queue wraparound and worker synchronization. The
 test checks that 256 consecutive flat triangles fit in a single copy when
 the queue has contiguous space, and that 100 idle fences cause no wakeups.
-These are host checks. New 3DS gameplay speed still needs a hardware run.
+After synchronizing the worker, the PS1 frame loop checks display registers
+locally if there are no pending vertex batches. It also leaves the worker
+asleep on a held refresh if no GPU frame is open. A pending draw or an open
+frame still goes to the worker. Run `bash tools/gpu-compare/regress.sh` and
+`python3 tools/frontend-overhead/library_check.py` to exercise both cases.
+Each test checks 100 idle calls and a case that needs the worker.
+
+With frameskip enabled, the New 3DS renderer uses one strided GPU copy to
+retain just the displayed columns, with a one-texel margin rounded out to
+whole tiles. Stereo mirroring, Old 3DS and horizontally wrapping windows
+keep the full-width transfer. With Frameskip **Off** there is no copy to
+reduce. Run `bash tests/pica_scanout/run.sh` to check all 524,800 valid
+horizontal windows and the fallback cases.
+
+| Held picture starting at (0, 0) | Previous bytes per copy | New bytes per copy | Reduction |
+|---|---:|---:|---:|
+| 320 × 240 | 491,520 | 157,440 | 68.0% |
+| 512 × 240 | 491,520 | 249,600 | 49.2% |
+
+These host checks count worker calls and bytes requested from the GPU.
+Gameplay speed and frame pacing still need measurement on a New 3DS.
 
 For a repeatable first comparison, use the same Crash Bandicoot disc and
 save at N. Sanity Beach on both builds. Set the FPS counter to **Detailed**,
@@ -87,7 +107,9 @@ turn **Frameskip** off and lower the 3D slider. Keep rewind and fast forward
 off. Warm up for 10 seconds and repeat the same route for one minute on
 upstream, this fork and upstream again. Record speed, pictures per second,
 audio interruptions and visible hitches. Repeat with Auto frameskip if
-speed falls below 100%.
+speed falls below 100%. With Auto enabled, also compare the left and right
+edges with Smooth on and off, move the 3D slider up and down, and check
+that returning from the pause menu shows the correct picture.
 
 The original game targets [30 pictures per second on NTSC and 25 on PAL](https://all-things-andy-gavin.com/2012/01/06/parlez-vous-crash/).
 At full speed an NTSC game can process about 60 video refreshes per second

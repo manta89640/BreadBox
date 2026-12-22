@@ -2352,7 +2352,7 @@ static bool run_game(const char *path, const char *save_name, const char *title)
 			presented++;
 			top_paints += repaint_top;
 			bottom_paints += repaint;
-		} else { video_hold(); held++; }
+		} else { video_hold_synced(); held++; }
 		u64 end_work = svcGetSystemTick();
 		if (repaint_top && dev_enabled()) {
 			if (picture_last) {

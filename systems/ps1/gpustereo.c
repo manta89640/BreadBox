@@ -11,6 +11,7 @@
 #include <string.h>
 #include "../../psx3d/vendor/citro3d/internal.h"
 #include "app_log.h"
+#include "cold_code.h"
 #include "app_config.h"
 #include "platform_video.h"
 #include "dev_switches.h"
@@ -19,6 +20,7 @@
 #include "gpustereo.h"
 #include "ps1_hooks.h"
 #include "../../core/plugins/gpulib/gpu.h"
+#include "../../core/plugins/gpu_pica/pica_scanout.h"
 #include "../../core/libpcsxcore/psx3d_depth.h"
 
 #define VRAM_W 1024
@@ -315,6 +317,17 @@ static noinline void mirror_copy(u32 *src, u32 sdim, u32 *dst, u32 ddim, u32 siz
 			(u32 *)((u8 *)right_hold.data + off), ddim, size, flags);
 		hold_valid = true;
 	}
+}
+
+// The stereo wrapper recognizes held pictures by their zero stride.
+// Use the actual mirroring state, including transitions of the 3D slider.
+noinline __attribute__((BB_MENU_SECTION("text.tail")))
+void pica_copy_scanout(u32 *src, u32 sd, u32 *dst, u32 dd, u32 bytes, u32 flags)
+{
+	if (g_new3ds && !mirror && !sd && !dd)
+		pica_copy_bands(src, dst, bytes, flags, gpu.screen.src_x, gpu.screen.w, true);
+	else
+		GX_TextureCopy(src, sd, dst, dd, bytes, flags);
 }
 
 Result __wrap_GX_TextureCopy(u32 *src, u32 sdim, u32 *dst, u32 ddim, u32 size, u32 flags)
