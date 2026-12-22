@@ -1,19 +1,17 @@
 // Direct PICA200 commands for the GPU renderer's draws
 // (docs/building.md).
 //
-// citro3d's C3D_DrawArrays sends every dirty state block in full, one
-// GPUCMD call per register, then the eleven draw commands the same way.
-// Here the same registers are written straight into citro3d's command
-// buffer: every dirty block in full, in citro3d's order, and the draw
-// commands from a template. citro3d's context stays the authority: its
+// Write dirty blocks directly into citro3d's command buffer. Consecutive
+// texture, combiner, viewport and scissor registers share an incremental
+// header, just as in citro3d. Keep the full ordered register stream, including
+// the draw template and cache operations. citro3d owns the context. Its
 // dirty flags are cleared exactly as C3Di_UpdateContext clears them, and
 // anything else (citro2d, a new program, frame buffer or attribute layout,
 // a restore after the HOME Menu) still goes through citro3d.
 //
 // Only writing the registers that changed is NOT the same on the real
 // GPU: it changes pixels at polygon edges although the register state is
-// identical. The PICA direct-render check proves the command stream with the real
-// citro3d 1.7.1 code.
+// identical. Do not elide individual writes inside dirty blocks.
 #include "../../psx3d/vendor/citro3d/internal.h"
 #include <stdint.h>
 #include <string.h>
@@ -84,11 +82,12 @@ void picadirect_draw_arrays(GPU_Primitive_t primitive, int first, int size)
 	u32 flags = ctx->flags;
 	// Anything beyond the renderer's own state changes goes through citro3d.
 	if ((flags & ~(BLOCKS | C3DiF_Active | C3DiF_DrawUsed)) || ctx->lightEnv || ctx->fixedAttribDirty ||
-		(ctx->texEnvBuf & 7) == GPU_GAS || !gpuCmdBuf || gpuCmdBufSize - gpuCmdBufOffset < ROOM) {
+		(ctx->texEnvBuf & 7) == GPU_GAS || !gpuCmdBuf ||
+		gpuCmdBufSize - gpuCmdBufOffset < ROOM) {
 		cmdroom_draw_arrays(primitive, first, size);
 		return;
 	}
-	if (flags & C3DiF_TexAll)
+	if (__builtin_expect(flags & C3DiF_TexAll, 0))
 		for (int i = 0; i < 3; i++)
 			if ((flags & C3DiF_Tex(i)) && ctx->tex[i] && !C3Di_TexIs2D(ctx->tex[i])) {
 				cmdroom_draw_arrays(primitive, first, size);
@@ -134,18 +133,21 @@ void picadirect_draw_arrays(GPU_Primitive_t primitive, int first, int size)
 			(const u32 *)&ctx->texEnv[stage], sizeof(C3D_TexEnv) / 4);
 	}
 	ctx->flags = (flags & ~BLOCKS) | C3DiF_DrawUsed;
-	gpuCmdBufOffset = p - gpuCmdBuf;
+	u32 used = p - gpuCmdBuf;
 
-	// shader uniforms the renderer changed
+	// Publish the offset early only when the SDK must append uniforms.
+	// Otherwise keep the write pointer through the draw template.
 	if (!uniforms_clean()) {
+		gpuCmdBufOffset = used;
 		C3D_UpdateUniforms(GPU_VERTEX_SHADER);
 		C3D_UpdateUniforms(GPU_GEOMETRY_SHADER);
+		used = gpuCmdBufOffset;
+		p = gpuCmdBuf + used;
 	}
 
-	p = gpuCmdBuf + gpuCmdBufOffset;
 	picadirect_copy_tail(p + 1, draw_template + 1, sizeof(draw_template) - sizeof(*p));
 	p[0] = primitive;
 	p[6] = size;
 	p[8] = first;
-	gpuCmdBufOffset += sizeof(draw_template) / 4;
+	gpuCmdBufOffset = used + sizeof(draw_template) / 4;
 }

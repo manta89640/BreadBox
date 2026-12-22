@@ -28,23 +28,28 @@ static C3D_Context good(void *buf, void *queue)
 static int register_words(void)
 {
 	static const u32 values[] = {0xabcdef01, 0, 0x12345678, 0xffffffff, 0x80000000};
-	for (int n = 0; n <= 5; ++n)
+	for (unsigned n = 0; n <= 5; ++n)
 		for (u32 first = 0; first < 1024 && first + n <= 1024; ++first) {
-			u32 output[12] = {0};
-			u32 expected[12] = {0};
-			output[0] = expected[0] = 0xfeedbeef;
-			output[11] = expected[11] = 0xdeadbeef;
-			for (int i = 0; i < n; ++i) {
-				expected[2 * i + 1] = values[i];
-				expected[2 * i + 2] = GPUCMD_HEADER(0, 0xF, first + i);
+			u32 output[12], expected[12];
+			memset(output, 0xa5, sizeof(output));
+			memset(expected, 0xa5, sizeof(expected));
+			// libctru GPUCMD_Add layout, including the even-word alignment
+			// slot. A zero-length helper call must leave both guards intact.
+			unsigned words = 0;
+			if (n) {
+				words = (n + 2u) & ~1u;
+				expected[1] = values[0];
+				expected[2] = GPUCMD_HEADER((unsigned)(n > 1), 0xf, first) | ((n - 1) << 20);
+				memcpy(expected + 3, values + 1, (n - 1) * sizeof(u32));
+				if (!(n & 1)) expected[words] = 0;
 			}
-			if (put_words(output + 1, first, values, n) != output + 1 + 2 * n ||
+			if (put_words(output + 1, first, values, n) != output + 1 + words ||
 			    memcmp(output, expected, sizeof(output))) {
-				fprintf(stderr, "direct register writes differ at %u (%d words)\n", first, n);
+				fprintf(stderr, "direct packet differs at %u (%u values)\n", first, n);
 				return 1;
 			}
 		}
-	puts("direct register writes match complete packets");
+	puts("direct packets preserve every valid register span, padding and guards");
 	return 0;
 }
 

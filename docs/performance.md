@@ -71,6 +71,12 @@ The New 3DS has not been measured game by game for this release.
 
 ## Checking a change
 
+### PlayStation command and vertex work
+
+The [PICA200 engineering notes](dev/pica-ps1.md) cover the command encoder,
+shorter vertex shader and checks against the compiled 3DS graphics library.
+Both optimizations apply with frameskip off as well as on.
+
 ### New 3DS PlayStation GPU queue
 
 This fork changes how the emulator sends drawing commands to its GPU worker.

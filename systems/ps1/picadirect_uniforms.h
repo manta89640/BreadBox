@@ -15,7 +15,12 @@ static inline bool uniforms_clean(void)
 
 	_Static_assert(C3D_FVUNIF_COUNT == 96 && C3D_IVUNIF_COUNT == 4,
 		"check the shader dirty flag array lengths");
-	u32 any = C3D_BoolUnifsDirty[0] | C3D_BoolUnifsDirty[1] | integer[0] | integer[1];
+	// Only zero versus nonzero matters. Read both shader flags without
+	// assuming that the SDK array is halfword-aligned or aliasing it.
+	uint16_t bools;
+	_Static_assert(sizeof(C3D_BoolUnifsDirty) == sizeof(bools), "check boolean flag layout");
+	__builtin_memcpy(&bools, C3D_BoolUnifsDirty, sizeof(bools));
+	u32 any = bools | integer[0] | integer[1];
 	const u32 *end = flags + 2 * C3D_FVUNIF_COUNT / 4;
 	do {
 		// Load multiple assigns words in ascending register order.
