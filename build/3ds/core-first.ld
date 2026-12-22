@@ -73,6 +73,8 @@ SECTIONS
 		. = MAX(., __bb_disc_text_start + 0x3c4);
 		*pcsx_rearmed_libretro_ctr.a:(.text.cdread_compressed .text.tok2msf .text.parsetoc .text.cdread_2048)
 		*pcsx_rearmed_libretro_ctr.a:(.text.ISOopen)
+		/* Keep XA recovery inside the existing disc reader padding. */
+		*pcsx_rearmed_libretro_ctr.a:(.psx3d_cold.text.xa_recovery .psx3d_cold.rodata.xa_recovery)
 		. = MAX(., __bb_disc_text_start + 0x3334);
 		*pcsx_rearmed_libretro_ctr.a:(.text.ISOclose)
 		. = MAX(., __bb_disc_text_start + 0x3470);

@@ -18,7 +18,14 @@ static unsigned sector_reads;
 static unsigned fail_read;
 
 static void volume(unsigned char ll, unsigned char lr, unsigned char rl, unsigned char rr, unsigned int cycle) {}
-static void xa(xa_decode_t *pcm, unsigned int cycle, int is_start) {}
+static int played;
+static xa_decode_t output;
+static void xa(xa_decode_t *pcm, unsigned int cycle, int is_start)
+{
+    assert(is_start == (played == 0));
+    output = *pcm;
+    played++;
+}
 static int cdda(short *pcm, int bytes, unsigned int cycle, int is_start) { return 0; }
 SPUsetCDvol SPU_setCDvol = volume;
 SPUplayADPCMchannel SPU_playADPCMchannel = xa;
@@ -29,9 +36,8 @@ unsigned char *sbi_sectors;
 int sbi_len;
 Rcnt rcnts[4];
 void CheckPPFCache(unsigned char *data, unsigned char m, unsigned char s, unsigned char f) {}
-u16 calcCrc(u8 *data, int len) { return 0; }
+u16 calcCrc(const u8 *data, int len) { return 0; }
 int CheckCdrom(void) { return 0; }
-int xa_decode_sector(xa_decode_t *state, const unsigned char *data, int first_sector) { return 0; }
 
 int cdra_getStatus(struct CdrStat *status)
 {
@@ -257,6 +263,130 @@ static void read_result(int deferred, int failed)
     no_response();
 }
 
+static void form1_checksum(void)
+{
+    u32 edc = 0;
+    for (int i = 4; i < 12 + 2048; i++) {
+        edc ^= sector[i];
+        for (int k = 0; k < 8; k++)
+            edc = (edc >> 1) ^ ((edc & 1) ? 0xd8018001u : 0);
+    }
+    for (int i = 0; i < 4; i++)
+        sector[12 + 2048 + i] = edc >> (8 * i);
+    memset(sector + 12 + 2052, 0xcc, 256);
+}
+
+static void stripped_audio(void)
+{
+    memset(sector, 0, sizeof(sector));
+    sector[3] = 2;
+    for (int i = 12; i < 12 + 2048; i += 128) {
+        memset(sector + i, 1, 16);
+        memset(sector + i + 16, 0xf1, 112);
+    }
+    form1_checksum();
+}
+
+static u8 ram[0x200000];
+
+static void stream(unsigned lba, unsigned mode, unsigned file, unsigned chan)
+{
+    reset_controller(10000000);
+    psxRegs.ptrs.psxM = ram;
+    played = 0;
+    cdrWrite2(mode);
+    command(CdlSetmode);
+    response(Acknowledge, STATUS_ROTATING, -1);
+    cdrWrite2(file);
+    cdrWrite2(chan);
+    command(CdlSetfilter);
+    response(Acknowledge, STATUS_ROTATING, -1);
+    unsigned msf = lba + 150;
+    setloc(itob((msf / 4500)), itob((msf / 75 % 60)), itob((msf % 75)), STATUS_ROTATING);
+    command(CdlReadN);
+    response(Acknowledge, STATUS_ROTATING, -1);
+    while (!sector_reads && psxRegs.cycle < 100000000)
+        run_event(PSXINT_CDREAD, cdrPlayReadInterrupt);
+    assert(sector_reads == 1);
+}
+
+static void xa_recovery(void)
+{
+    const unsigned movie = MODE_SPEED | MODE_STRSND | MODE_SIZE_2340;
+    const unsigned voice = MODE_SPEED | MODE_STRSND | MODE_SF;
+    stripped_audio();
+    stream(133134, movie, 0, 0); // other serial
+    response(DataReady, STATUS_READ | STATUS_ROTATING, -1);
+    assert(!played);
+    strcpy(CdromId, "SLUS00707");
+    stream(39358, voice, 1, 7); // data area
+    response(DataReady, STATUS_READ | STATUS_ROTATING, -1);
+    stream(133134, MODE_SPEED, 0, 0);
+    response(DataReady, STATUS_READ | STATUS_ROTATING, -1);
+    sector[2060] ^= 1; // bad EDC
+    stream(133134, movie, 0, 0);
+    response(DataReady, STATUS_READ | STATUS_ROTATING, -1);
+    sector[2060] ^= 1;
+    sector[10] = 8; // nonblank second copy
+    stream(133134, movie, 0, 0);
+    response(DataReady, STATUS_READ | STATUS_ROTATING, -1);
+    sector[10] = 0;
+    sector[12 + 15 * 128 + 15] ^= 1; // damaged final parameter copy
+    form1_checksum();
+    stream(133134, movie, 0, 0);
+    response(DataReady, STATUS_READ | STATUS_ROTATING, -1);
+    memset(sector + 12, 0, 2048);
+    form1_checksum();
+    stream(133134, movie, 0, 0);
+    response(DataReady, STATUS_READ | STATUS_ROTATING, -1);
+    memcpy(sector + 12, "\x60\x01\x01\x80", 4); // STR frame
+    form1_checksum();
+    stream(133127, movie, 0, 0);
+    response(DataReady, STATUS_READ | STATUS_ROTATING, -1);
+    stripped_audio();
+    stream(133134, movie, 0, 0);
+    no_response();
+    assert(played == 1 && output.freq == 37800 && output.stereo && output.nsamples == 2016);
+    assert(output.pcm[3800] == 2048 && output.pcm[3801] == -2048);
+    assert(sector[6] == 0 && sector[2064] == 0xcc);
+    stream(39359, voice, 3, 5);
+    for (int i = 1; i <= 13; i++) {
+        no_response();
+        run_event(PSXINT_CDREAD, cdrPlayReadInterrupt);
+        assert(played == (i >= 5) + (i >= 13));
+    }
+    no_response();
+    u8 *table = ram + 0xaa894;
+    table[12] = 1;
+    table[23] = 1;
+    table[24] = 1;
+    table[28] = 8;
+    table[35] = 2;
+    table[726 * 12 + 4] = table[726 * 12 + 7] = 3;
+    for (int i = 0; i < 2; i++) {
+        stream(39359, voice, 1 + i, 0);
+        assert(played == !i);
+        for (int j = 0; j < 8; j++)
+            run_event(PSXINT_CDREAD, cdrPlayReadInterrupt);
+        assert(played == 1);
+    }
+    Config.Xa = 1;
+    stream(133134, movie, 0, 0);
+    assert(!played);
+    Config.Xa = 0;
+
+    // Original headers and both final sound groups must survive bit for bit.
+    sector[4] = sector[8] = 3;
+    sector[6] = sector[10] = 0x64;
+    sector[7] = sector[11] = 1;
+    memset(sector + 2060, 0, 256);
+    xa_decode_t expected = {0};
+    assert(!xa_decode_sector(&expected, sector + 4, 1));
+    stream(133134, movie, 0, 0);
+    assert(played == 1);
+    assert(!memcmp(output.pcm, expected.pcm, 4032 * sizeof(short)));
+}
+
 int main(void)
 {
     pause_during_seek(CdlSeekL, 10000000);
@@ -273,6 +403,7 @@ int main(void)
     read_result(0, 1);
     read_result(1, 0);
     read_result(1, 1);
-    puts("CD-ROM seek and read interrupt checks passed");
+    xa_recovery();
+    puts("CD-ROM seek, read interrupt and XA recovery checks passed");
     return 0;
 }

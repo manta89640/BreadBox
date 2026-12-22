@@ -1365,6 +1365,154 @@ static void cdrUpdateTransferBuf(const u8 *buf)
 		CDR_LOG("FifoOffset(1) %d/%d\n", cdr.FifoOffset, cdr.FifoSize);
 }
 
+/*
+ * Some SLUS-00707 images were rebuilt from 2048-byte sectors. The converter
+ * erased both XA subheaders, replacing sound groups 16 and 17 with Form 1
+ * EDC/ECC. Recover only that layout. The CD thread's buffer stays read-only.
+ * Scratch is consumed synchronously, never referenced across reads or saves.
+ */
+#define XA_RECOVERY __attribute__((noinline, section(".psx3d_cold.text.xa_recovery")))
+#define XA_CONSTANT __attribute__((section(".psx3d_cold.rodata.xa_recovery")))
+static alignas(4) u8 recoveredXa[DATA_SIZE] __attribute__((section(".bb_menu_bss")));
+
+static XA_RECOVERY int strippedXa(const u8 *data)
+{
+	// Reflected CD-ROM EDC polynomial 0xd8018001, four bits at a time.
+	static const u32 step[16] XA_CONSTANT = {
+		0x00000000, 0x99011001, 0x82012001, 0x1b003000,
+		0xb4014001, 0x2d005000, 0x36006000, 0xaf017001,
+		0xd8018001, 0x41009000, 0x5a00a000, 0xc301b001,
+		0x6c00c000, 0xf501d001, 0xee01e001, 0x7700f000,
+	};
+	unsigned i, j, any = 0;
+	u32 edc = 0, stored;
+
+	// Require both copies of all 128 sound parameters. Reject STR video,
+	// empty padding and invalid four-bit predictors before checking EDC.
+	for (i = 0; i < 2048; i += 128) {
+		const u8 *p = data + i;
+		if (memcmp(p, p + 4, 4) || memcmp(p + 8, p + 12, 4))
+			return 0;
+		for (j = 4; j < 12; j++) {
+			if (p[j] >= 0x40 || (p[j] & 15) > 12)
+				return 0;
+			any |= p[j];
+		}
+	}
+	if (!any)
+		return 0;
+	// The eight preceding zero bytes leave the initial accumulator at zero.
+	for (i = 0; i < 2048; i++) {
+		edc ^= data[i];
+		edc = (edc >> 4) ^ step[edc & 15];
+		edc = (edc >> 4) ^ step[edc & 15];
+	}
+	memcpy(&stored, data + 2048, sizeof(stored));
+	return edc == SWAP32(stored);
+}
+
+enum { SH_XA_START = 39359, SH_MOVIES = 133127, SH_END = 261965 };
+
+static XA_RECOVERY unsigned shXaFile(unsigned lba, unsigned channel)
+{
+	// US g_FileXaLoc banks all start on the same eight-sector boundary.
+	static const u32 banks[] XA_CONSTANT = {
+		SH_XA_START, 41511, 45943, 53439, 59991, 63895, 67951, 93959, 104343
+	};
+	// Read the game's own sorted gSDXATable to respect file changes on
+	// the same channel. Each entry is bank, offset:24/channel, time:24/file.
+	// An unrecognized overlay can still select the channel via Setfilter.
+	const u8 *ram = psxRegs.ptrs.psxM;
+	const unsigned table = 0xaa894;
+	unsigned bank = 1, i, file = 0;
+	if (!ram || psxMu32(table + 12) != 1 || psxMu32(table + 16) != 0 ||
+	    psxMu32(table + 726 * 12 + 4) != 0x03000003)
+		return cdr.FilterFile;
+	while (bank < sizeof(banks) / sizeof(banks[0]) && lba >= banks[bank])
+		bank++;
+	lba -= banks[bank - 1];
+	for (i = 1; i <= 726; i++) {
+		const u8 *entry = ram + table + i * 12;
+		if (entry[0] != bank || entry[7] != channel)
+			continue;
+		if ((psxMu32(table + i * 12 + 4) & 0xffffff) > lba)
+			break;
+		file = entry[11];
+	}
+	return file;
+}
+
+static XA_RECOVERY const u8 *cdrStreamBuffer(void)
+{
+	static const char serial[] XA_CONSTANT = "SLUS00707";
+	const u8 *buf = cdra_getBuffer();
+	const u8 *pos = cdr.SetSectorPlay;
+	unsigned lba, file = 1, channel = 0;
+	if (!buf || !(cdr.Mode & MODE_STRSND) || buf[3] != 2 ||
+	    buf[4] || buf[5] || buf[6] || buf[7] || buf[8] || buf[9] || buf[10] || buf[11] ||
+	    memcmp(CdromId, serial, sizeof(serial)))
+		return buf;
+
+	lba = MSF2SECT(pos[0], pos[1], pos[2]);
+	if (lba < SH_XA_START || lba >= SH_END || !strippedXa(buf + 12))
+		return buf;
+	if (lba < SH_MOVIES) {
+		channel = (lba - SH_XA_START) & 7;
+		if (channel == cdr.FilterChannel)
+			file = shXaFile(lba, channel);
+	}
+	// Movies have a single unfiltered stream. Keep the normal CD logic
+	// responsible for channel selection, interrupts, mute and XA disable.
+	memcpy(recoveredXa, buf, 12 + 2048);
+	recoveredXa[4] = recoveredXa[8] = file;
+	recoveredXa[5] = recoveredXa[9] = channel;
+	recoveredXa[6] = recoveredXa[10] = 0x64;
+	recoveredXa[7] = recoveredXa[11] = 1; // 37.8 kHz stereo, four bits
+	// The static zero tail resets ADPCM history across the missing groups.
+	return recoveredXa;
+}
+
+static XA_RECOVERY int cdrDecodeStream(xa_decode_t *xa, const u8 *sector, int first)
+{
+	int ret = xa_decode_sector(xa, sector, first);
+	enum { valid = 16 * 112, gap = 2 * 112, overlap = 32 };
+	short *pcm = xa->pcm;
+	unsigned best = ~0u, lag = gap + overlap, i, j;
+	if (ret || sector != recoveredXa + 4 || !xa->stereo || xa->nsamples != valid + gap)
+		return ret;
+
+	// Conceal the lost 224 stereo frames with a phase-matched repeat.
+	// Use one lag for both channels and overlap the join to limit clicks.
+	for (i = gap + overlap; i <= 768; i++) {
+		unsigned error = 0;
+		for (j = 2 * (valid - overlap); j < 2 * valid; j += 4) {
+			error += abs(pcm[j] - pcm[j - 2 * i]);
+			error += abs(pcm[j + 1] - pcm[j + 1 - 2 * i]);
+		}
+		if (error < best) {
+			best = error;
+			lag = i;
+			if (!best)
+				break;
+		}
+	}
+	for (i = 0; i < 2 * overlap; i++) {
+		int weight = i / 2;
+		j = 2 * (valid - overlap) + i;
+		pcm[j] += ((pcm[j - 2 * lag] - pcm[j]) * weight) >> 5;
+	}
+	memcpy(pcm + 2 * valid, pcm + 2 * (valid - lag), 2 * gap * sizeof(*pcm));
+	for (i = 0; i < 2 * overlap; i++) {
+		j = 2 * (valid + gap - overlap) + i;
+		pcm[i] = (pcm[i] * (int)(i / 2)) >> 5;
+		pcm[j] = (pcm[j] * (31 - (int)(i / 2))) >> 5;
+	}
+	return ret;
+}
+
+#undef XA_RECOVERY
+#undef XA_CONSTANT
+
 static void cdrReadInterrupt(void)
 {
 	const struct { u8 file, chan, mode, coding; } *subhdr;
@@ -1390,7 +1538,7 @@ static void cdrReadInterrupt(void)
 
 	read_ok = ReadTrack(cdr.SetSectorPlay);
 	if (read_ok)
-		buf = cdra_getBuffer();
+		buf = cdrStreamBuffer();
 	if (buf == NULL)
 		read_ok = 0;
 
@@ -1435,7 +1583,7 @@ static void cdrReadInterrupt(void)
 		if (Config.Xa)
 			break;
 		is_start = !cdr.AdpcmActive;
-		cdr.AdpcmActive = !xa_decode_sector(&cdr.Xa, buf + 4, is_start);
+		cdr.AdpcmActive = !cdrDecodeStream(&cdr.Xa, buf + 4, is_start);
 		if (cdr.AdpcmActive)
 			SPU_playADPCMchannel(&cdr.Xa, psxRegs.cycle, is_start);
 	} while (0);

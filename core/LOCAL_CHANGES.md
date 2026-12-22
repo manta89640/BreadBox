@@ -1,5 +1,17 @@
 # Local core changes
 
+- `libpcsxcore/cdrom.c` recovers XA from US Silent Hill (SLUS00707) images
+  rebuilt from 2048-byte sectors. It requires a streaming read in the HILL
+  region, two blank subheaders, 16 valid sound groups and a matching Form 1
+  checksum. It leaves the image and read cache untouched. The US game
+  [selects files and channels](https://github.com/shdecompilations/silent-hill-decomp/blob/ae9ba34f3788ee6fe2a7e4bde02126d48ea0cdcd/src/bodyprog/sound/sd_call.c#L918-L935)
+  in eight-way audio banks. Recovery checks the running game's clip table
+  for file boundaries. Movies carry a single interleaved audio stream.
+  [XA framing](https://psx-spx.consoledev.net/cdromformat/#cdrom-xa-subheader-file-channel-interleave)
+  requires 2,016 stereo frames per sector at 37.8 kHz. A short crossfaded
+  repeat supplies the missing 224 frames. A raw dump of the original disc
+  is preferable for exact audio. Run `sh tests/cdrom_seek/run.sh` on Linux
+  for synthetic CD controller and decoder checks.
 - `plugins/gpu_pica/gpu_pica.c` skips a display-query worker call after the
   frontend fence when both vertex queues are empty. `pica_scanout.h` narrows
   held-frame GPU copies on New 3DS while stereo mirroring is inactive. The
