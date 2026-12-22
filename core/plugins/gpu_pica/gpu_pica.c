@@ -101,8 +101,7 @@ static void pica_flip_local(void);
 static void pica_prepare_present_local(void);
 static void PICA_COLD pica_stats_local(char *buf, int n);
 static void PICA_COLD pica_probe_local(char *buf, int n);
-// The command-list loop has no thread check. Only CPU-visible boundaries
-// and frontend inspection use these synchronous owner-thread requests.
+// Only CPU-visible boundaries and frontend inspection use synchronous owner calls.
 int (*pica_thread_call)(void (*call)(void *), void *data);
 enum thread_op {
   TH_SETTLE_RECT, TH_SETTLE_VRAM, TH_DROP_FILLS, TH_READ_RECT, TH_READ_ALL,
@@ -119,6 +118,7 @@ static inline int thread_request(enum thread_op op, int x, int y, int w, int h, 
   return pica_thread_call(thread_execute, &req);
 }
 static void thread_noop(void *data) { (void)data; }
+void pica_thread_fence(void *) __attribute__((alias("thread_noop")));
 void pica_thread_sync(void)
 {
   if (pica_thread_call)
@@ -248,11 +248,11 @@ static bool gpu_readable;
 static int known_fx0 = 1, known_fx1, known_fy0, known_fy1;
 static int alt_fx0 = 1, alt_fx1, alt_fy0, alt_fy1;   // a second one (see grow_known)
 static unsigned st_read_pixels, st_read_bytes;
-static inline bool rtt_old(void)
+// Align the first renderer function after gpulib to keep its pinned address.
+static inline bool __attribute__((aligned(64))) rtt_old(void)
 {
 	return (pica_debug & RTT_OLD) || (!rtt_detected && !(pica_debug & RTT_FORCE_NEW));
 }
-
 
 // PS1 drawing state (GP0 E1-E6)
 static struct {

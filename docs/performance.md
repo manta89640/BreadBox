@@ -71,6 +71,30 @@ The New 3DS has not been measured game by game for this release.
 
 ## Checking a change
 
+### New 3DS PlayStation GPU queue
+
+This fork changes how the emulator sends drawing commands to its GPU worker.
+It keeps the game clock, frameskip defaults, audio and game presets unchanged.
+Run `bash tests/gpu_async/run.sh` to check packet order, emulated cycles,
+stereo depth callbacks, queue wraparound and worker synchronization. The
+test checks that 256 consecutive flat triangles fit in a single copy when
+the queue has contiguous space, and that 100 idle fences cause no wakeups.
+These are host checks. New 3DS gameplay speed still needs a hardware run.
+
+For a repeatable first comparison, use the same Crash Bandicoot disc and
+save at N. Sanity Beach on both builds. Set the FPS counter to **Detailed**,
+turn **Frameskip** off and lower the 3D slider. Keep rewind and fast forward
+off. Warm up for 10 seconds and repeat the same route for one minute on
+upstream, this fork and upstream again. Record speed, pictures per second,
+audio interruptions and visible hitches. Repeat with Auto frameskip if
+speed falls below 100%.
+
+The original game targets [30 pictures per second on NTSC and 25 on PAL](https://all-things-andy-gavin.com/2012/01/06/parlez-vous-crash/).
+At full speed an NTSC game can process about 60 video refreshes per second
+while drawing one new picture every two refreshes.
+
+### Comparing the full scene set
+
 Use the same scenes, settings, warmup and network conditions, and measure a
 baseline, the candidate and the baseline again (A/B/A). Compare against the mean
 of both baseline runs and report how far they drift apart. For PlayStation, the

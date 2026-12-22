@@ -230,6 +230,17 @@ static void add_draw_area_e(struct psx_gpu_async *agpu, uint32_t pos, int force,
       (ex_regs[4] & 0x3ff) + 1, ((ex_regs[4] >> 10) & 0x1ff) + 1);
 }
 
+// Copy a run of complete commands into space reserved by the sole producer.
+// end is the logical queue position, including this run but excluding skips.
+static inline void copy_run(struct psx_gpu_async *agpu, uint32_t end,
+    const uint32_t *list, int start, int pos)
+{
+  unsigned words = pos - start;
+  if (words)
+    memcpy(agpu->cmd_buffer + ((end - words) & AGPU_BUF_MASK),
+           list + start, words * sizeof(*list));
+}
+
 int gpu_async_do_cmd_list(struct psx_gpu *gpu, const uint32_t *list_data, int list_len,
  int *cpu_cycles_sum_out, int *cpu_cycles_last, int *last_cmd, int *vram_dirty)
 {
@@ -262,6 +273,14 @@ int gpu_async_do_cmd_list(struct psx_gpu *gpu, const uint32_t *list_data, int li
     if (pos)
       renderer_do_cmd_list((uint32_t *)list_data, pos, agpu->ex_regs, &cyc_sum, &cyc, &cmd);
   }
+
+  // Reserve at most one contiguous span. An acquire of pos_used covers the
+  // whole span: the consumer can only free more space until we publish it.
+  // Keep the packet-at-a-time path for wrap padding and backpressure.
+  int run = -1;
+  if ((unsigned)(list_len - pos) <= AGPU_BUF_LEN - (pos_added & AGPU_BUF_MASK) &&
+      list_len - pos <= calc_space_for_add(agpu, pos_added))
+    run = pos;
 
   for (; pos < list_len; pos += len)
   {
@@ -407,7 +426,15 @@ int gpu_async_do_cmd_list(struct psx_gpu *gpu, const uint32_t *list_data, int li
         break;
     }
     rendered_anything |= rendered;
-    if (dst_can_add) {
+    if (likely(run >= 0)) {
+      if (unlikely(skip)) {
+        copy_run(agpu, pos_added, list_data, run, pos);
+        run = pos + len;
+      }
+      else
+        pos_added += len;
+    }
+    else if (dst_can_add) {
       if (!skip) {
         int added = dst_can_add = do_add_pos(agpu, list, len, &pos_added);
         pos_handled += added;
@@ -417,6 +444,10 @@ int gpu_async_do_cmd_list(struct psx_gpu *gpu, const uint32_t *list_data, int li
     }
   }
 breakloop:
+  if (run >= 0) {
+    copy_run(agpu, pos_added, list_data, run, pos);
+    pos_handled = pos;
+  }
   *cpu_cycles_sum_out += cyc_sum;
   *cpu_cycles_last = cyc;
   *last_cmd = cmd;
@@ -494,22 +525,24 @@ static STRHEAD_RET_TYPE gpu_async_thread(void *unused)
   slock_lock(agpu->lock);
   while (!agpu->exit)
   {
-    if (agpu->call) {
-      void (*call)(void *) = agpu->call;
-      void *data = agpu->call_data;
-      slock_unlock(agpu->lock);
-      call(data);
-      slock_lock(agpu->lock);
-      agpu->call = NULL;
-      agpu->call_done = 1;
-      scond_signal(agpu->cond_add);
-      continue;
-    }
     int len = RDPOS(agpu->pos_added) - agpu->pos_used;
     int pos = agpu->pos_used & AGPU_BUF_MASK;
     int done, cycles_dummy = 0, cmd = -1;
     assert(len >= 0);
     if (len == 0 && !renderer_dirty) {
+      // The submitting thread waits for this call. Drain and flush its
+      // preceding commands first, without a separate idle/wake round trip.
+      if (agpu->call) {
+        void (*call)(void *) = agpu->call;
+        void *data = agpu->call_data;
+        slock_unlock(agpu->lock);
+        call(data);
+        slock_lock(agpu->lock);
+        agpu->call = NULL;
+        agpu->call_done = 1;
+        scond_signal(agpu->cond_add);
+        continue;
+      }
       switch (agpu->wait_mode) {
         case waitmode_full:
         case waitmode_target:
@@ -829,7 +862,8 @@ void gpu_async_try_delayed_flip(struct psx_gpu *gpu, int force)
   uint32_t target = 0;
   int check_ret = 0;
 
-  if (!agpu || agpu->delayed_flip.src_x == -1)
+  // PICA always fully synchronizes scanout and never schedules a delayed flip.
+  if (psx3d_renderer_is_pica() || !agpu || agpu->delayed_flip.src_x == -1)
     return;
   check_ret = calc_scanout_wait(gpu, gpu->screen.src_x, gpu->screen.src_y, &target);
   if (force) {
@@ -969,7 +1003,14 @@ int gpu_async_call(void (*call)(void *), void *data)
   if (sthread_isself(agpu->thread))
 #endif
     return 0;
+#ifdef GPU_PICA
+  if (call == pica_thread_fence) {
+    gpu_async_sync(&gpu);
+    return 1;
+  }
+#else
   gpu_async_sync(&gpu);
+#endif
   slock_lock(agpu->lock);
   assert(!agpu->call);
   agpu->call_data = data;

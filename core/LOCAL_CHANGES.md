@@ -1,5 +1,14 @@
 # Local core changes
 
+- `plugins/gpulib/gpu_async.c`, `plugins/gpu_pica/gpu_pica.c` and
+  `gpu_pica_thread.h` batch contiguous commands on the New 3DS GPU worker
+  path. The producer checks space once and copies each uninterrupted run.
+  Ring wrap and low space use the original per-packet checks. The worker
+  finishes drawing and flushing before executing an owner callback. A pure
+  fence waits for idle without sending a no-op to the worker. PICA always
+  synchronizes scanout, so it can omit the delayed-flip search. Aligning
+  the first renderer function keeps the following code at its original
+  addresses in the pinned build. See `tests/gpu_async/` for regression tests.
 - `libpcsxcore/cdriso.c`: propagate failed CHD hunk reads as `-1` before copying
   sector or subchannel data. Invalidate the overwritten cache slot on failure;
   record a hunk identity only after a successful read. Regression coverage:
